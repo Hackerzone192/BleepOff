@@ -24,6 +24,8 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from matching import find_explicit_candidates
+
 ROOT = Path(__file__).resolve().parents[1]
 ENV_FILE = ROOT / ".env"
 CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "")
@@ -115,6 +117,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/current":
             self.show_current_track()
             return
+        if parsed.path == "/matches":
+            self.show_explicit_matches()
+            return
         if parsed.path == "/logout":
             with STATE.lock:
                 STATE.access_token = STATE.refresh_token = ""
@@ -190,6 +195,47 @@ class Handler(BaseHTTPRequestHandler):
             if result.get("refresh_token"):
                 STATE.refresh_token = result["refresh_token"]
             return STATE.access_token
+
+    def show_explicit_matches(self) -> None:
+        token = self.get_access_token()
+        if not token:
+            self.send_page("Connect Spotify", "<p>Your session is missing or expired.</p><p><a href='/'>Connect Spotify</a></p>")
+            return
+        status, result = request_json(CURRENTLY_PLAYING_URL, headers={"Authorization": f"Bearer {token}"})
+        if status == 204:
+            self.send_page("Nothing playing", "<p>Start a track in Spotify, then try again.</p><p><a href='/matches'>Retry</a></p>")
+            return
+        if status != 200:
+            self.send_page("Spotify API error", f"<p>HTTP {status}</p><pre>{html.escape(json.dumps(result, indent=2))}</pre>", 502)
+            return
+        item = result.get("item") or {}
+        try:
+            candidates = find_explicit_candidates(item, token)
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            self.send_page("Spotify search error", f"<p>Spotify returned HTTP {exc.code}.</p><pre>{html.escape(detail)}</pre><p><a href='/current'>Back</a></p>", 502)
+            return
+        except (URLError, TimeoutError, ValueError) as exc:
+            self.send_page("Search failed", f"<p>{html.escape(str(exc))}</p><p><a href='/matches'>Try again</a></p>", 502)
+            return
+        title = html.escape(item.get("name", "Unknown track"))
+        artist = html.escape(", ".join(a.get("name", "") for a in item.get("artists", [])))
+        if not candidates:
+            body = f"<h2>Playing: {title}</h2><p>{artist}</p><p>No close explicit match found. This does not prove that none exists.</p>"
+        else:
+            rows = []
+            for candidate in candidates:
+                href = html.escape(candidate.get("url", ""), quote=True)
+                rows.append(
+                    "<li><b>" + html.escape(candidate["name"]) + "</b><br>"
+                    + html.escape(candidate["artists"]) + "<br><small>"
+                    + html.escape(candidate["album"]) + " · match "
+                    + str(round(candidate["score"] * 100)) + "%</small><br>"
+                    + (f'<a href="{href}" target="_blank" rel="noopener">Open explicit version in Spotify</a>' if href else "")
+                    + "</li>"
+                )
+            body = f"<h2>Playing: {title}</h2><p>{artist}</p><h3>Possible explicit versions</h3><ol>" + "".join(rows) + "</ol>"
+        self.send_page("Explicit matches", body + "<p><a href='/matches'>Search again</a> · <a href='/current'>Back</a></p>")
 
     def show_current_track(self) -> None:
         token = self.get_access_token()
