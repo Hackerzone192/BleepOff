@@ -173,7 +173,7 @@ class Handler(BaseHTTPRequestHandler):
             STATE.access_token = result.get("access_token", "")
             STATE.refresh_token = result.get("refresh_token", "")
             STATE.expires_at = time.time() + int(result.get("expires_in", 3600)) - 30
-        self.send_page("Spotify connected", "<p>Authorization successful.</p><p><a href='/current'>Show currently playing track</a></p>")
+        self.send_page("Spotify connected", "<p>Authorization successful.</p><p><a href='/current'>Show currently playing track</a> · <a href='/matches'>Find explicit version</a></p>")
 
     def get_access_token(self) -> str:
         with STATE.lock:
