@@ -83,11 +83,23 @@ STATE = State()
 def page(title: str, body: str) -> bytes:
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#111111">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>{html.escape(title)}</title>
-<style>body{{font:16px system-ui;max-width:680px;margin:12vh auto;padding:24px;background:#111;color:#eee}}
-.card{{background:#202020;padding:28px;border-radius:16px}}a,button{{color:#111;background:#1ed760;padding:12px 18px;border:0;border-radius:24px;font-weight:700;text-decoration:none;cursor:pointer}}
-small{{color:#aaa}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style>
-<div class="card"><h1>BleepOff</h1>{body}</div></html>""".encode()
+<style>
+*{{box-sizing:border-box}}
+body{{font:16px system-ui;max-width:680px;margin:0 auto;padding:24px 16px;min-height:100vh;background:#111;color:#eee;display:flex;align-items:center}}
+.card{{width:100%;background:#202020;padding:24px;border-radius:20px;overflow-wrap:anywhere}}
+h1{{font-size:clamp(28px,8vw,40px);margin-top:0}} h2{{line-height:1.25}}
+a,button{{display:inline-block;color:#111;background:#1ed760;padding:13px 18px;border:0;border-radius:24px;font-weight:700;text-decoration:none;cursor:pointer;margin:6px 4px 6px 0}}
+button{{font:inherit;font-weight:700}} p,li{{line-height:1.5}} li{{margin:18px 0}}
+small{{color:#aaa}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}
+@media(max-width:420px){{body{{padding:12px}}.card{{padding:18px}}a,button{{padding:12px 15px}}}}
+</style>
+<div class="card"><h1>BleepOff</h1>{body}</div>
+<script>if("serviceWorker" in navigator && location.protocol === "https:"){{navigator.serviceWorker.register("/sw.js").catch(()=>{{}});}}</script>
+</html>""".encode()
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_: Any) -> None:
@@ -103,6 +115,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/manifest.webmanifest":
+            data = b'{"name":"BleepOff","short_name":"BleepOff","start_url":"/","display":"standalone","background_color":"#111111","theme_color":"#111111"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/manifest+json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if parsed.path == "/sw.js":
+            data = b'const CACHE="bleepoff-shell-v1"; self.addEventListener("install",e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(["/"])))); self.addEventListener("fetch",e=>{if(e.request.method==="GET" && new URL(e.request.url).origin===location.origin)e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)));});'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if parsed.path == "/":
             if not CLIENT_ID:
                 self.send_page("Setup needed", "<h2>Spotify Client ID is missing</h2><p>Add it to the project root .env file. See .env.example.</p>")
