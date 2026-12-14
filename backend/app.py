@@ -25,7 +25,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from matching import find_explicit_candidates
-from storage import save_replacement, list_replacements, delete_replacement
+from storage import save_replacement, list_replacements, delete_replacement, find_replacement
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV_FILE = ROOT / ".env"
@@ -107,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
             if not CLIENT_ID:
                 self.send_page("Setup needed", "<h2>Spotify Client ID is missing</h2><p>Add it to the project root .env file. See .env.example.</p>")
                 return
-            self.send_page("Connect Spotify", '<p>Connect your Spotify account to read the track currently playing.</p><p><a href="/login">Connect Spotify</a></p><p><a href="/library">My replacements</a></p><small>Permission requested: currently playing track only.</small>')
+            self.send_page("Connect Spotify", '<p>Connect your Spotify account to read the track currently playing.</p><p><a href="/login">Connect Spotify</a></p><p><a href="/auto">Check saved replacement</a></p><p><a href="/library">My replacements</a></p><small>Permission requested: currently playing track only.</small>')
             return
         if parsed.path == "/login":
             self.start_login()
@@ -117,6 +117,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/current":
             self.show_current_track()
+            return
+        if parsed.path == "/auto":
+            self.show_auto_replacement()
             return
         if parsed.path == "/matches":
             self.show_explicit_matches()
@@ -317,6 +320,43 @@ class Handler(BaseHTTPRequestHandler):
             body = f"<h2>Playing: {title}</h2><p>{artist}</p><h3>Possible explicit versions</h3><ol>" + "".join(rows) + "</ol>"
         self.send_page("Explicit matches", body + "<p><a href='/library'>My replacements</a> · <a href='/matches'>Search again</a> · <a href='/current'>Back</a></p>")
 
+
+    def show_auto_replacement(self) -> None:
+        token = self.get_access_token()
+        if not token:
+            self.send_page("Connect Spotify", "<p>Your session is missing or expired.</p><p><a href='/'>Connect Spotify</a></p>")
+            return
+        status, result = request_json(
+            CURRENTLY_PLAYING_URL,
+            headers={"Authorization": f"Bearer {token}"}
+        )
+        if status == 204:
+            self.send_page("Nothing playing", "<p>Start a track in Spotify, then try again.</p><p><a href='/auto'>Retry</a></p>")
+            return
+        if status != 200:
+            self.send_page("Spotify API error", f"<p>HTTP {status}</p><pre>{html.escape(json.dumps(result, indent=2))}</pre>", 502)
+            return
+        item = result.get("item") or {}
+        saved = find_replacement(item.get("id", ""))
+        title = html.escape(item.get("name", "Unknown track"))
+        artists = html.escape(", ".join(a.get("name", "") for a in item.get("artists", [])))
+        if saved:
+            replacement = html.escape(saved["replacement_name"])
+            replacement_artists = html.escape(saved["replacement_artists"])
+            link = html.escape(saved["replacement_url"], quote=True)
+            body = (
+                f"<h2>Saved replacement found</h2><p>Playing: <b>{title}</b> — {artists}</p>"
+                f"<p>Explicit version: <b>{replacement}</b> — {replacement_artists}</p>"
+                f"<p><a href='{link}' target='_blank' rel='noopener'>Open explicit version in Spotify</a></p>"
+            )
+        else:
+            body = (
+                f"<h2>No saved replacement yet</h2><p>Playing: <b>{title}</b> — {artists}</p>"
+                "<p>Find a possible explicit version and save it to your library.</p>"
+                "<p><a href='/matches'>Find explicit version</a></p>"
+            )
+        self.send_page("Automatic replacement check", body + "<p><a href='/auto'>Check again</a> · <a href='/library'>My replacements</a> · <a href='/'>Home</a></p>")
+
     def show_current_track(self) -> None:
         token = self.get_access_token()
         if not token:
@@ -335,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
         album = (item.get("album") or {}).get("name", "")
         link = ((item.get("external_urls") or {}).get("spotify", ""))
         link_html = f'<p><a href="{html.escape(link, quote=True)}" target="_blank" rel="noopener">Open in Spotify</a></p>' if link else ""
-        self.send_page("Currently playing", f"<h2>{html.escape(name)}</h2><p>{html.escape(artists)}</p><small>{html.escape(album)}</small>{link_html}<p><a href='/current'>Refresh</a> · <a href='/logout'>Disconnect</a></p>")
+        self.send_page("Currently playing", f"<h2>{html.escape(name)}</h2><p>{html.escape(artists)}</p><small>{html.escape(album)}</small>{link_html}<p><a href='/auto'>Check saved replacement</a> · <a href='/current'>Refresh</a> · <a href='/logout'>Disconnect</a></p>")
 
 def main() -> None:
     load_env()
