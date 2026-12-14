@@ -35,7 +35,9 @@ SCOPES = os.getenv("SPOTIFY_SCOPES", "user-read-currently-playing")
 AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
 CURRENTLY_PLAYING_URL = "https://api.spotify.com/v1/me/player/currently-playing"
-PORT = 8888
+PORT = int(os.getenv("PORT", "8888"))
+HOST = os.getenv("HOST", "127.0.0.1")
+ACCESS_CODE = os.getenv("BLEEPOFF_ACCESS_CODE", "")
 
 def load_env() -> None:
     global CLIENT_ID, REDIRECT_URI, SCOPES
@@ -105,6 +107,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_: Any) -> None:
         pass
 
+    def authorized(self) -> bool:
+        if not ACCESS_CODE:
+            return True
+        header = self.headers.get("Authorization", "")
+        try:
+            decoded = base64.b64decode(header.split(" ", 1)[1]).decode("utf-8") if header.startswith("Basic ") else ""
+            _, supplied = decoded.split(":", 1)
+        except (ValueError, UnicodeDecodeError):
+            supplied = ""
+        if secrets.compare_digest(supplied, ACCESS_CODE):
+            return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="BleepOff"')
+        self.end_headers()
+        return False
+
     def send_page(self, title: str, body: str, status: int = 200) -> None:
         content = page(title, body)
         self.send_response(status)
@@ -114,6 +132,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def do_GET(self) -> None:
+        if not self.authorized():
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/manifest.webmanifest":
             data = b'{"name":"BleepOff","short_name":"BleepOff","start_url":"/","display":"standalone","background_color":"#111111","theme_color":"#111111"}'
@@ -165,6 +185,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_page("Not found", "<p>Not found.</p>", 404)
 
     def do_POST(self) -> None:
+        if not self.authorized():
+            return
         length = int(self.headers.get("Content-Length", "0"))
         if length > 16384:
             self.send_page("Request too large", "<p>Request rejected.</p>", 413)
@@ -410,7 +432,7 @@ def main() -> None:
     load_env()
     if not CLIENT_ID:
         print("Missing SPOTIFY_CLIENT_ID. Create a .env file in the project root; see .env.example.")
-    server = HTTPServer(("127.0.0.1", PORT), Handler)
+    server = HTTPServer((HOST, PORT), Handler)
     print(f"BleepOff running at http://127.0.0.1:{PORT}")
     threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}")).start()
     try:
