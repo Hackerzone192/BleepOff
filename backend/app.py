@@ -1,0 +1,229 @@
+"""Local BleepOff Spotify PKCE proof of concept.
+
+Run from the repository root:
+    python -m pip install -r backend/requirements.txt
+    python backend/app.py
+
+Then open http://127.0.0.1:8888 and connect Spotify.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import os
+import secrets
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+ENV_FILE = ROOT / ".env"
+CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "")
+REDIRECT_URI = os.getenv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8888/callback")
+SCOPES = os.getenv("SPOTIFY_SCOPES", "user-read-currently-playing")
+AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
+TOKEN_URL = "https://accounts.spotify.com/api/token"
+CURRENTLY_PLAYING_URL = "https://api.spotify.com/v1/me/player/currently-playing"
+PORT = 8888
+
+def load_env() -> None:
+    global CLIENT_ID, REDIRECT_URI, SCOPES
+    if not ENV_FILE.exists():
+        return
+    for raw in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", CLIENT_ID)
+    REDIRECT_URI = os.getenv("SPOTIFY_REDIRECT_URI", REDIRECT_URI)
+    SCOPES = os.getenv("SPOTIFY_SCOPES", SCOPES)
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+def request_json(url: str, data: dict[str, str] | None = None,
+                 headers: dict[str, str] | None = None) -> tuple[int, Any]:
+    payload = urllib.parse.urlencode(data).encode() if data is not None else None
+    req = Request(url, data=payload, headers=headers or {})
+    try:
+        with urlopen(req, timeout=20) as response:
+            body = response.read()
+            return response.status, json.loads(body) if body else {}
+    except HTTPError as exc:
+        body = exc.read()
+        try:
+            parsed = json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            parsed = {"error": body.decode("utf-8", "replace")}
+        return exc.code, parsed
+
+class State:
+    verifier = ""
+    state = ""
+    access_token = ""
+    refresh_token = ""
+    expires_at = 0.0
+    lock = threading.Lock()
+
+STATE = State()
+
+def page(title: str, body: str) -> bytes:
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html.escape(title)}</title>
+<style>body{{font:16px system-ui;max-width:680px;margin:12vh auto;padding:24px;background:#111;color:#eee}}
+.card{{background:#202020;padding:28px;border-radius:16px}}a,button{{color:#111;background:#1ed760;padding:12px 18px;border:0;border-radius:24px;font-weight:700;text-decoration:none;cursor:pointer}}
+small{{color:#aaa}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style>
+<div class="card"><h1>BleepOff</h1>{body}</div></html>""".encode()
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_: Any) -> None:
+        pass
+
+    def send_page(self, title: str, body: str, status: int = 200) -> None:
+        content = page(title, body)
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/":
+            if not CLIENT_ID:
+                self.send_page("Setup needed", "<h2>Spotify Client ID is missing</h2><p>Add it to the project root .env file. See .env.example.</p>")
+                return
+            self.send_page("Connect Spotify", '<p>Connect your Spotify account to read the track currently playing.</p><p><a href="/login">Connect Spotify</a></p><small>Permission requested: currently playing track only.</small>')
+            return
+        if parsed.path == "/login":
+            self.start_login()
+            return
+        if parsed.path == "/callback":
+            self.handle_callback(urllib.parse.parse_qs(parsed.query))
+            return
+        if parsed.path == "/current":
+            self.show_current_track()
+            return
+        if parsed.path == "/logout":
+            with STATE.lock:
+                STATE.access_token = STATE.refresh_token = ""
+                STATE.expires_at = 0
+            self.send_page("Disconnected", '<p>Local Spotify session cleared.</p><p><a href="/">Back</a></p>')
+            return
+        self.send_page("Not found", "<p>Not found.</p>", 404)
+
+    def start_login(self) -> None:
+        verifier = b64url(secrets.token_bytes(64))
+        challenge = b64url(hashlib.sha256(verifier.encode()).digest())
+        state = secrets.token_urlsafe(24)
+        with STATE.lock:
+            STATE.verifier, STATE.state = verifier, state
+        params = {
+            "client_id": CLIENT_ID,
+            "response_type": "code",
+            "redirect_uri": REDIRECT_URI,
+            "scope": SCOPES,
+            "state": state,
+            "code_challenge_method": "S256",
+            "code_challenge": challenge,
+        }
+        self.send_response(302)
+        self.send_header("Location", AUTHORIZE_URL + "?" + urllib.parse.urlencode(params))
+        self.end_headers()
+
+    def handle_callback(self, query: dict[str, list[str]]) -> None:
+        error = query.get("error", [""])[0]
+        if error:
+            self.send_page("Spotify authorization failed", f"<p>{html.escape(error)}</p><p><a href='/'>Try again</a></p>", 400)
+            return
+        code = query.get("code", [""])[0]
+        returned_state = query.get("state", [""])[0]
+        with STATE.lock:
+            verifier, expected_state = STATE.verifier, STATE.state
+        if not code or not secrets.compare_digest(returned_state, expected_state):
+            self.send_page("Authorization error", "<p>Missing code or invalid state. Please try again.</p><p><a href='/'>Back</a></p>", 400)
+            return
+        status, result = request_json(TOKEN_URL, {
+            "client_id": CLIENT_ID,
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": REDIRECT_URI,
+            "code_verifier": verifier,
+        }, {"Content-Type": "application/x-www-form-urlencoded"})
+        if status != 200:
+            self.send_page("Token exchange failed", f"<pre>{html.escape(json.dumps(result, indent=2))}</pre><p><a href='/'>Try again</a></p>", 502)
+            return
+        with STATE.lock:
+            STATE.access_token = result.get("access_token", "")
+            STATE.refresh_token = result.get("refresh_token", "")
+            STATE.expires_at = time.time() + int(result.get("expires_in", 3600)) - 30
+        self.send_page("Spotify connected", "<p>Authorization successful.</p><p><a href='/current'>Show currently playing track</a></p>")
+
+    def get_access_token(self) -> str:
+        with STATE.lock:
+            if STATE.access_token and time.time() < STATE.expires_at:
+                return STATE.access_token
+            refresh = STATE.refresh_token
+        if not refresh:
+            return ""
+        status, result = request_json(TOKEN_URL, {
+            "client_id": CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_token": refresh,
+        }, {"Content-Type": "application/x-www-form-urlencoded"})
+        if status != 200:
+            return ""
+        with STATE.lock:
+            STATE.access_token = result.get("access_token", "")
+            STATE.expires_at = time.time() + int(result.get("expires_in", 3600)) - 30
+            if result.get("refresh_token"):
+                STATE.refresh_token = result["refresh_token"]
+            return STATE.access_token
+
+    def show_current_track(self) -> None:
+        token = self.get_access_token()
+        if not token:
+            self.send_page("Connect Spotify", "<p>Your session is missing or expired.</p><p><a href='/'>Connect Spotify</a></p>")
+            return
+        status, result = request_json(CURRENTLY_PLAYING_URL, headers={"Authorization": f"Bearer {token}"})
+        if status == 204:
+            self.send_page("Nothing playing", "<p>Spotify is not currently playing a track.</p><p><a href='/current'>Refresh</a> · <a href='/logout'>Disconnect</a></p>")
+            return
+        if status != 200:
+            self.send_page("Spotify API error", f"<p>HTTP {status}</p><pre>{html.escape(json.dumps(result, indent=2))}</pre><p><a href='/'>Home</a></p>", status if status < 500 else 502)
+            return
+        item = result.get("item") or {}
+        artists = ", ".join(a.get("name", "") for a in item.get("artists", []))
+        name = item.get("name", "Unknown track")
+        album = (item.get("album") or {}).get("name", "")
+        link = ((item.get("external_urls") or {}).get("spotify", ""))
+        link_html = f'<p><a href="{html.escape(link, quote=True)}" target="_blank" rel="noopener">Open in Spotify</a></p>' if link else ""
+        self.send_page("Currently playing", f"<h2>{html.escape(name)}</h2><p>{html.escape(artists)}</p><small>{html.escape(album)}</small>{link_html}<p><a href='/current'>Refresh</a> · <a href='/logout'>Disconnect</a></p>")
+
+def main() -> None:
+    load_env()
+    if not CLIENT_ID:
+        print("Missing SPOTIFY_CLIENT_ID. Create a .env file in the project root; see .env.example.")
+    server = HTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"BleepOff running at http://127.0.0.1:{PORT}")
+    threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}")).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping BleepOff.")
+    finally:
+        server.server_close()
+
+if __name__ == "__main__":
+    main()
