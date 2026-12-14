@@ -25,6 +25,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from matching import find_explicit_candidates
+from storage import save_replacement, list_replacements, delete_replacement
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV_FILE = ROOT / ".env"
@@ -106,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
             if not CLIENT_ID:
                 self.send_page("Setup needed", "<h2>Spotify Client ID is missing</h2><p>Add it to the project root .env file. See .env.example.</p>")
                 return
-            self.send_page("Connect Spotify", '<p>Connect your Spotify account to read the track currently playing.</p><p><a href="/login">Connect Spotify</a></p><small>Permission requested: currently playing track only.</small>')
+            self.send_page("Connect Spotify", '<p>Connect your Spotify account to read the track currently playing.</p><p><a href="/login">Connect Spotify</a></p><p><a href="/library">My replacements</a></p><small>Permission requested: currently playing track only.</small>')
             return
         if parsed.path == "/login":
             self.start_login()
@@ -120,6 +121,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/matches":
             self.show_explicit_matches()
             return
+        if parsed.path == "/library":
+            self.show_library()
+            return
         if parsed.path == "/logout":
             with STATE.lock:
                 STATE.access_token = STATE.refresh_token = ""
@@ -127,6 +131,67 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page("Disconnected", '<p>Local Spotify session cleared.</p><p><a href="/">Back</a></p>')
             return
         self.send_page("Not found", "<p>Not found.</p>", 404)
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length > 16384:
+            self.send_page("Request too large", "<p>Request rejected.</p>", 413)
+            return
+        form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
+        values = {key: items[0] for key, items in form.items() if items}
+        if self.path == "/save":
+            required = ["source_id", "source_name", "source_artists", "replacement_id",
+                        "replacement_name", "replacement_artists", "replacement_url"]
+            if any(not values.get(key) for key in required):
+                self.send_page("Cannot save", "<p>Some track details are missing.</p><p><a href='/matches'>Back</a></p>", 400)
+                return
+            try:
+                score = float(values.get("score", "0"))
+                if not 0 <= score <= 1:
+                    raise ValueError("Invalid match score")
+                save_replacement(
+                    {"id": values["source_id"], "name": values["source_name"], "artists": values["source_artists"]},
+                    {"id": values["replacement_id"], "name": values["replacement_name"],
+                     "artists": values["replacement_artists"], "url": values["replacement_url"], "score": score}
+                )
+            except (ValueError, KeyError) as exc:
+                self.send_page("Cannot save", f"<p>{html.escape(str(exc))}</p>", 400)
+                return
+            self.send_response(303)
+            self.send_header("Location", "/library")
+            self.end_headers()
+            return
+        if self.path == "/delete":
+            source_id = values.get("source_id", "")
+            if source_id:
+                delete_replacement(source_id)
+            self.send_response(303)
+            self.send_header("Location", "/library")
+            self.end_headers()
+            return
+        self.send_page("Not found", "<p>Not found.</p>", 404)
+
+    def show_library(self) -> None:
+        entries = list_replacements()
+        if not entries:
+            body = "<p>Your personal replacement library is empty.</p>"
+        else:
+            cards = []
+            for entry in entries:
+                link = html.escape(entry["replacement_url"], quote=True)
+                source = html.escape(entry["source_name"])
+                source_artist = html.escape(entry["source_artists"])
+                replacement = html.escape(entry["replacement_name"])
+                replacement_artist = html.escape(entry["replacement_artists"])
+                source_id = html.escape(entry["source_id"], quote=True)
+                cards.append(
+                    f"<li><b>{source}</b> — {source_artist}<br>→ <b>{replacement}</b> — {replacement_artist}"
+                    f"<br><a href='{link}' target='_blank' rel='noopener'>Open replacement in Spotify</a>"
+                    f"<form method='post' action='/delete'><input type='hidden' name='source_id' value='{source_id}'>"
+                    f"<button type='submit'>Remove</button></form></li>"
+                )
+            body = "<ol>" + "".join(cards) + "</ol>"
+        self.send_page("My replacements", body + "<p><a href='/matches'>Find another</a> · <a href='/'>Home</a></p>")
 
     def start_login(self) -> None:
         verifier = b64url(secrets.token_bytes(64))
@@ -226,16 +291,31 @@ class Handler(BaseHTTPRequestHandler):
             rows = []
             for candidate in candidates:
                 href = html.escape(candidate.get("url", ""), quote=True)
+                source_artists = ", ".join(a.get("name", "") for a in item.get("artists", []))
+                form_values = {
+                    "source_id": item.get("id", ""),
+                    "source_name": item.get("name", ""),
+                    "source_artists": source_artists,
+                    "replacement_id": candidate.get("id", ""),
+                    "replacement_name": candidate.get("name", ""),
+                    "replacement_artists": candidate.get("artists", ""),
+                    "replacement_url": candidate.get("url", ""),
+                    "score": str(candidate.get("score", 0)),
+                }
+                hidden = "".join(
+                    f'<input type="hidden" name="{html.escape(key, quote=True)}" value="{html.escape(str(value), quote=True)}">'
+                    for key, value in form_values.items()
+                )
                 rows.append(
                     "<li><b>" + html.escape(candidate["name"]) + "</b><br>"
                     + html.escape(candidate["artists"]) + "<br><small>"
                     + html.escape(candidate["album"]) + " · match "
                     + str(round(candidate["score"] * 100)) + "%</small><br>"
                     + (f'<a href="{href}" target="_blank" rel="noopener">Open explicit version in Spotify</a>' if href else "")
-                    + "</li>"
+                    + f"<form method='post' action='/save'>{hidden}<button type='submit'>Save replacement</button></form></li>"
                 )
             body = f"<h2>Playing: {title}</h2><p>{artist}</p><h3>Possible explicit versions</h3><ol>" + "".join(rows) + "</ol>"
-        self.send_page("Explicit matches", body + "<p><a href='/matches'>Search again</a> · <a href='/current'>Back</a></p>")
+        self.send_page("Explicit matches", body + "<p><a href='/library'>My replacements</a> · <a href='/matches'>Search again</a> · <a href='/current'>Back</a></p>")
 
     def show_current_track(self) -> None:
         token = self.get_access_token()
