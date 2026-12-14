@@ -10,7 +10,7 @@ import json
 
 def normalize(value: str) -> str:
     value = value.casefold()
-    value = re.sub(r"\\([^)]*\\)|\\[[^]]*\\]", " ", value)
+    value = re.sub(r"\([^)]*\)|\[[^]]*\]", " ", value)
     value = re.sub(r"[^a-z0-9]+", " ", value)
     return " ".join(value.split())
 
