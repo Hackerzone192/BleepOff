@@ -1,6 +1,6 @@
-# BleepOff backend — first Spotify proof of concept
+# BleepOff backend — local Spotify prototype
 
-This local proof of concept uses Spotify OAuth Authorization Code with PKCE. It does not need a Client Secret.
+This proof of concept uses Spotify OAuth Authorization Code with PKCE. It does not need a Client Secret.
 
 ## Run
 
@@ -15,12 +15,21 @@ python -m pip install -r backend/requirements.txt
 python backend/app.py
 ```
 
-The app opens at `http://127.0.0.1:8888`. Choose **Connect Spotify**, approve the single requested permission, then choose **Show currently playing track**.
+Open `http://127.0.0.1:8888`, connect Spotify, and approve the currently-playing-track permission.
 
-The access and refresh tokens are held in memory only and are cleared when the process stops. This is intentional for the first local prototype. Do not expose this development server to the public internet.
+## Features in this prototype
 
-## Current limitations
+- Spotify PKCE sign-in and token refresh.
+- Read the currently playing track.
+- Search Spotify for possible explicit versions and rank candidates by title, artist, and duration similarity.
+- Save a chosen clean-to-explicit replacement in a local SQLite database.
+- View and remove saved replacements at **My replacements**.
+
+The database file `bleepoff.sqlite3` is created in the repository root on first use and is ignored by Git. It stays on this computer; it is not synced to GitHub. OAuth tokens are held in memory only and are cleared when the process stops.
+
+## Limitations
 
 - Local desktop proof of concept only; no Android or Windows installer yet.
-- Reads track metadata only. It does not capture, download, alter, or stream audio.
-- Matching clean/explicit versions is the next milestone.
+- Matching is heuristic. Review candidates before saving; a high score is not a guarantee.
+- Reads metadata and links only. It does not capture, download, alter, or stream audio.
+- Do not expose this development server to the public internet.
