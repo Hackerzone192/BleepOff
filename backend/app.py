@@ -36,7 +36,7 @@ AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
 CURRENTLY_PLAYING_URL = "https://api.spotify.com/v1/me/player/currently-playing"
 PORT = int(os.getenv("PORT", "8888"))
-HOST = os.getenv("HOST", "127.0.0.1")
+HOST = os.getenv("HOST", "0.0.0.0")
 ACCESS_CODE = os.getenv("BLEEPOFF_ACCESS_CODE", "")
 
 def load_env() -> None:
