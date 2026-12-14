@@ -58,3 +58,15 @@ def delete_replacement(source_id: str) -> bool:
     with connect() as db:
         cursor = db.execute("DELETE FROM replacements WHERE source_id = ?", (source_id,))
         return cursor.rowcount > 0
+
+
+def find_replacement(source_id: str) -> dict[str, Any] | None:
+    """Return the saved replacement for a Spotify source track ID."""
+    if not source_id:
+        return None
+    with connect() as db:
+        row = db.execute(
+            "SELECT * FROM replacements WHERE source_id = ?",
+            (source_id,)
+        ).fetchone()
+        return dict(row) if row else None
